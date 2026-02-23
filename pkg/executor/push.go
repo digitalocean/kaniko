@@ -19,6 +19,7 @@ package executor
 import (
 	"bytes"
 	"encoding/json"
+	stderrs "errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -61,6 +62,54 @@ const (
 	UpstreamClientUaKey = "UPSTREAM_CLIENT_TYPE"
 	DummyDestination    = "docker.io/unset-repo/unset-image-name"
 )
+
+func hasManifestBlobUnknownError(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	var registryErr *transport.Error
+	if !stderrs.As(err, &registryErr) {
+		return false
+	}
+
+	for _, diagnostic := range registryErr.Errors {
+		if diagnostic.Code == transport.ManifestBlobUnknownErrorCode {
+			return true
+		}
+	}
+
+	return false
+}
+
+func rematerializeImageForPush(image v1.Image, ref name.Reference) (v1.Image, func(), error) {
+	tmpFile, err := os.CreateTemp("", "kaniko-push-*.tar")
+	if err != nil {
+		return nil, nil, errors.Wrap(err, "creating temporary tarball for push rematerialization")
+	}
+	tmpPath := tmpFile.Name()
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return nil, nil, errors.Wrap(err, "closing temporary tarball file")
+	}
+
+	cleanup := func() {
+		_ = os.Remove(tmpPath)
+	}
+
+	if err := tarball.WriteToFile(tmpPath, ref, image); err != nil {
+		cleanup()
+		return nil, nil, errors.Wrap(err, "writing image tarball for push rematerialization")
+	}
+
+	materializedImage, err := tarball.ImageFromPath(tmpPath, nil)
+	if err != nil {
+		cleanup()
+		return nil, nil, errors.Wrap(err, "loading rematerialized image from tarball")
+	}
+
+	return materializedImage, cleanup, nil
+}
 
 func (w *withUserAgent) RoundTrip(r *http.Request) (*http.Response, error) {
 	ua := []string{fmt.Sprintf("kaniko/%s", version.Version())}
@@ -253,6 +302,10 @@ func DoPush(image v1.Image, opts *config.KanikoOptions) error {
 	// continue pushing unless an error occurs
 	for _, destRef := range destRefs {
 		registryName := destRef.Repository.Registry.Name()
+		pushImage := image
+		cleanupPushImage := func() {}
+		defer func() { cleanupPushImage() }()
+
 		if opts.Insecure || opts.InsecureRegistries.Contains(registryName) {
 			newReg, err := name.NewRegistry(registryName, name.WeakValidation, name.Insecure)
 			if err != nil {
@@ -276,18 +329,30 @@ func DoPush(image v1.Image, opts *config.KanikoOptions) error {
 		logrus.Infof("Pushing image to %s", destRef.String())
 
 		retryFunc := func() error {
-			dig, err := image.Digest()
+			dig, err := pushImage.Digest()
 			if err != nil {
 				return err
 			}
-			if err := remote.Write(destRef, image, remote.WithAuth(pushAuth), remote.WithTransport(rt)); err != nil {
+			if err := remote.Write(destRef, pushImage, remote.WithAuth(pushAuth), remote.WithTransport(rt)); err != nil {
 				return err
 			}
 			logrus.Infof("Pushed %s", destRef.Context().Digest(dig.String()))
 			return nil
 		}
 
-		if err := util.Retry(retryFunc, opts.PushRetry, 1000); err != nil {
+		err = util.Retry(retryFunc, opts.PushRetry, 1000)
+
+		if hasManifestBlobUnknownError(err) {
+			logrus.Warnf("Detected %s while pushing to %s; re-materializing image and applying additional registry consistency retries", transport.ManifestBlobUnknownErrorCode, registryName)
+			cleanupPushImage()
+			var rematerializeErr error
+			pushImage, cleanupPushImage, rematerializeErr = rematerializeImageForPush(image, destRef)
+			if rematerializeErr != nil {
+				return errors.Wrap(rematerializeErr, "rematerializing image for DOCR push retry")
+			}
+			err = util.Retry(retryFunc, opts.PushRetry, 1000)
+		}
+		if err != nil {
 			return errors.Wrap(err, fmt.Sprintf("failed to push to destination %s", destRef))
 		}
 	}

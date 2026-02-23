@@ -1,6 +1,6 @@
-# kaniko - Build Images In Kubernetes
+# DigitalOcean kaniko Fork
 
-## 🚨NOTE: kaniko is not an officially supported Google product🚨
+This is DigitalOcean's fork of kaniko.
 
 [![Unit tests](https://github.com/GoogleContainerTools/kaniko/actions/workflows/unit-tests.yaml/badge.svg)](https://github.com/GoogleContainerTools/kaniko/actions/workflows/unit-tests.yaml)
 [![Integration tests](https://github.com/GoogleContainerTools/kaniko/actions/workflows/integration-tests.yaml/badge.svg)](https://github.com/GoogleContainerTools/kaniko/actions/workflows/integration-tests.yaml)

@@ -18,6 +18,7 @@ package executor
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -33,9 +34,57 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/layout"
 	"github.com/google/go-containerregistry/pkg/v1/random"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/google/go-containerregistry/pkg/v1/validate"
 	"github.com/spf13/afero"
 )
+
+func TestHasManifestBlobUnknownError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "manifest blob unknown transport error",
+			err: &transport.Error{Errors: []transport.Diagnostic{{
+				Code: transport.ManifestBlobUnknownErrorCode,
+			}}},
+			want: true,
+		},
+		{
+			name: "transport error with different code",
+			err: &transport.Error{Errors: []transport.Diagnostic{{
+				Code: transport.ManifestInvalidErrorCode,
+			}}},
+			want: false,
+		},
+		{
+			name: "wrapped transport error",
+			err: fmt.Errorf("wrapped: %w", &transport.Error{Errors: []transport.Diagnostic{{
+				Code: transport.ManifestBlobUnknownErrorCode,
+			}}}),
+			want: true,
+		},
+		{
+			name: "generic string error",
+			err:  errors.New("MANIFEST_BLOB_UNKNOWN in plain text"),
+			want: false,
+		},
+		{
+			name: "nil error",
+			err:  nil,
+			want: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := hasManifestBlobUnknownError(tc.err)
+			if got != tc.want {
+				t.Fatalf("hasManifestBlobUnknownError() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
 
 func mustTag(t *testing.T, s string) name.Tag {
 	tag, err := name.NewTag(s, name.StrictValidation)
